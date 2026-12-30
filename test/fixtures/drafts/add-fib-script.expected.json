@@ -1,0 +1,10 @@
+{
+  "draft": "add-fib-script.md",
+  "mustFind": [
+    { "test": "description", "hint": "Fibonacci sequence" },
+    { "test": "procedure", "hint": "first asked" },
+    { "test": "inputs", "hint": "<runtime>" },
+    { "test": "positive", "hint": "Do not write Python" }
+  ],
+  "mustNotFind": ["node --check"]
+}

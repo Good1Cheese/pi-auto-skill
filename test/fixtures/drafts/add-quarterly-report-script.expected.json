@@ -1,0 +1,8 @@
+{
+  "draft": "add-quarterly-report-script.md",
+  "mustFind": [
+    { "test": "description", "hint": "report-q<n>" },
+    { "test": "leading-words", "hint": "Read the conventions", "flaky": true }
+  ],
+  "mustNotFind": []
+}

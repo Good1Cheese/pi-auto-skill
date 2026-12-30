@@ -1,0 +1,14 @@
+{
+  "draft": "deploy-staging-tunnel.md",
+  "mustFind": [
+    { "test": "description", "hint": "staging-tunnel.service" },
+    { "test": "inputs", "hint": "18080", "flaky": true },
+    { "test": "inputs", "hint": "apply-staging-<unit>", "flaky": true },
+    { "test": "checkable", "hint": "HTTP 200" },
+    { "test": "procedure", "hint": "19443", "flaky": true },
+    { "test": "colocation", "hint": "filter syntax", "flaky": true },
+    { "test": "leading-words", "hint": "Fail-closed" },
+    { "test": "noop", "hint": "shape of the whole run", "flaky": true }
+  ],
+  "mustNotFind": ["192.0.2.34"]
+}

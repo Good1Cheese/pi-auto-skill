@@ -1,2 +1,5 @@
 node_modules/
 *.log
+/.ab/
+auth.json
+/auto-skill.json

@@ -1,0 +1,23 @@
+{
+  "name": "@good1cheese/pi-auto-skill",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Pi extension that turns repeatable coding tasks into reviewed project skills.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Good1Cheese/pi-auto-skill.git"
+  },
+  "scripts": {
+    "test": "node --experimental-strip-types --test"
+  },
+  "pi": {
+    "extensions": ["./index.ts"]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  }
+}

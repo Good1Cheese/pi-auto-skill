@@ -1,0 +1,8 @@
+{
+  "draft": "add-npm-script.md",
+  "mustFind": [
+    { "test": "description", "hint": "This skill is about" },
+    { "test": "procedure", "hint": "Today I added" }
+  ],
+  "mustNotFind": ["<name> — the npm script name", "<message> — the text the script prints"]
+}
