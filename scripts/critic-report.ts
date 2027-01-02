@@ -274,6 +274,7 @@ function printCellDetails(cell: CellResult, fixture: Fixture): void {
 		const baited = fixture.sidecar.mustNotFind.some((bait) => finding.quote.includes(bait));
 		const tag = baited ? "FALSE(bait)" : matched ? "ok" : "FALSE";
 		console.log(`  ${tag} [${finding.test}] "${finding.quote}"`);
+		if (finding.omission) console.log(`         missing: ${finding.omission.missing}`);
 		console.log(`         fix: ${finding.fix}`);
 	}
 }

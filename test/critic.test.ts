@@ -5,7 +5,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { AutoSkillController, type AutoSkillHost, type Proposal } from "../src/controller.ts";
+import { AutoSkillController, reviewUI, type AutoSkillHost, type Proposal } from "../src/controller.ts";
 import { criticPrompt, MAX_CRITIC_PROBLEMS, MAX_FINDINGS_PER_TEST, parseCriticReply, invocationPrompt, parseInvocationReply, hasStepCriterion, renderProblems, unifiedDiff, sanitizeDiff, DIFF_MAX_LINES, DIFF_MAX_CHARS, skillReadCounts } from "../src/critic.ts";
 import { skillReadName } from "../src/skill-files.ts";
 import { DEFAULT_CRITIC, MAX_CRITIC_ROUNDS, resolveCriticConfig, validateConfigSchema, applyVerdictToRecord } from "../src/judge-route.ts";
@@ -82,6 +82,34 @@ test("parseCriticReply tolerates fenced replies and returns [] for garbage", () 
 	assert.equal(parseCriticReply(fenced, DRAFT)[0]?.test, "noop");
 	assert.deepEqual(parseCriticReply("the draft looks fine to me", DRAFT), []);
 	assert.deepEqual(parseCriticReply('{"problems":"nope"}', DRAFT), []);
+});
+
+test("null and malformed roots remain unverified without throwing", async () => {
+	for (const reply of ["null", "[null]", "{}", "garbage"]) {
+		const parsed = parseCriticReply(reply, DRAFT);
+		assert.equal(parsed.length, 0);
+		assert.ok(Object.values(parsed.verdicts).every((v) => v === null));
+	}
+	const { controller, proposal, calls } = await briefController({ criticReplies: ["null"] });
+	await controller.onProposal(proposal);
+	assert.equal(calls.edit, 1);
+	assert.match(calls.notify[0]!.message, /unverified/);
+});
+
+test("coverage omission requires a bounded exact anchor and specific missing behavior", () => {
+	const omission = { anchor: "port 30141", missing: "What to do when the tunnel fails" };
+	const parsed = parseCriticReply(JSON.stringify({ problems: [{ test: "coverage", omission, fix: "Describe recovery." }] }), DRAFT);
+	assert.deepEqual(parsed, [{ test: "coverage", quote: omission.anchor, omission, fix: "Describe recovery." }]);
+	assert.deepEqual(renderProblems(parsed), ["- [coverage] Anchor: port 30141; missing: What to do when the tunnel fails → Describe recovery."]);
+	for (const bad of [
+		{ anchor: "not present", missing: "recovery" }, { anchor: " ", missing: "recovery" },
+		{ anchor: "x".repeat(161), missing: "recovery" }, { anchor: "port 30141", missing: "  " },
+		{ anchor: 42, missing: "recovery" }, null, "port 30141",
+	]) {
+		assert.deepEqual(parseCriticReply(JSON.stringify({ problems: [{ test: "coverage", omission: bad, fix: "Fix it." }] }), DRAFT + "x".repeat(161)), []);
+	}
+	assert.deepEqual(parseCriticReply(JSON.stringify({ problems: [{ test: "inputs", omission, fix: "Fix it." }] }), DRAFT), []);
+	assert.match(criticPrompt(DRAFT, "x", ""), /real, consequential branch/);
 });
 
 test("renderProblems formats quote → fix", () => {
@@ -197,7 +225,7 @@ test("critic problems on round 1 go back to the agent; a clean round 2 reaches t
 	assert.match(second.message, /Saved to/);
 	assert.equal(calls.edit, 1);
 	assert.equal(calls.critic, 2);
-	assert.equal(calls.notify.length, 0, "a clean draft must not warn");
+	assert.match(calls.notify[0]!.message, /verdicts incomplete/);
 });
 
 test("exhausted critic rounds open the editor and warn with the problems", async () => {
@@ -215,13 +243,13 @@ test("exhausted critic rounds open the editor and warn with the problems", async
 	assert.match(calls.notify[0]!.message, /\[description\]/);
 });
 
-test("a critic quote that is not a substring is dropped: straight to the editor, no warning", async () => {
+test("a critic quote that is not a substring is dropped and incomplete verdicts warn", async () => {
 	const reply = JSON.stringify({ problems: [{ test: "noop", quote: "NOT IN THE DRAFT", fix: "x" }] });
 	const { controller, proposal, calls } = await briefController({ criticReplies: [reply] });
 	const result = await controller.onProposal(proposal);
 	assert.equal(result.ok, true);
 	assert.equal(calls.edit, 1);
-	assert.equal(calls.notify.length, 0);
+	assert.match(calls.notify[0]!.message, /verdicts incomplete/);
 	assert.doesNotMatch(result.message, /fails these tests/);
 });
 
@@ -397,7 +425,8 @@ test("a critic failure in round 2 does not resurrect round-1 findings (editor op
 	assert.equal(second.ok, true);
 	assert.match(second.message, /Saved to/);
 	assert.equal(calls.edit, 1);
-	assert.equal(calls.notify.length, 0, "stale round-1 findings must not warn after a later critic crash");
+	assert.match(calls.notify[0]!.message, /check failed/);
+	assert.doesNotMatch(calls.notify[0]!.message, /\[description\]/);
 	assert.equal(calls.criticErrors.filter((message) => message.includes("model unreachable")).length, 1);
 });
 
@@ -443,17 +472,21 @@ test("critic verdicts distinguish pass, fail, omitted, and legacy", () => {
 	assert.match(criticPrompt(DRAFT, "x", ""), /"tests"/);
 });
 
-test("invocation rendering and parsing handles all, partial, none, garbage, and empty", () => {
-	const prompt = invocationPrompt([{name:"old",description:"x".repeat(250),path:"/x"}], "new", "new description", ["first", "second"]);
-	assert.ok(prompt.includes("old: " + "x".repeat(219) + "…"));
-	assert.ok(prompt.includes("new: new description"));
-	assert.ok(prompt.includes("2. second"));
+test("invocation catalog is neutral, complete, ordered and bounded; replies are strict", () => {
+	const old = {name:"old",description:"x".repeat(250) + "TAIL",path:"/x"};
+	const prompt = invocationPrompt([old], "new", "new description", ["first", "second"]);
+	assert.ok(prompt.includes(old.description));
+	assert.ok(prompt.indexOf('"name":"new"') < prompt.indexOf('"name":"old"'));
+	assert.doesNotMatch(prompt, /candidate|proposed/i);
+	assert.equal(prompt, invocationPrompt([{name:"new",description:"new description",path:"/y"}], "old", old.description, ["first", "second"]));
+	assert.throws(() => invocationPrompt([old], "new", "x".repeat(33_000), ["first"]), /payload limit/);
+	assert.throws(() => invocationPrompt([{...old,name:"none"}], "new", "x", ["first"]), /ambiguous/);
 	const reply = (a: string, b: string) => JSON.stringify({choices:[{prompt:1,skill:a},{prompt:2,skill:b}]});
-	assert.deepEqual(parseInvocationReply(reply("new", "new"), "new", 2), []);
-	assert.deepEqual(parseInvocationReply(reply("new", "old"), "new", 2), [2]);
-	assert.deepEqual(parseInvocationReply(reply("none", "none"), "new", 2), [1,2]);
-	assert.equal(parseInvocationReply("garbage", "new", 2), null);
-	assert.deepEqual(parseInvocationReply("garbage", "new", 0), []);
+	const parse = (s: string) => parseInvocationReply(s, "new", 2, ["new", "old"]);
+	assert.deepEqual(parse(reply("new", "new")), []);
+	assert.deepEqual(parse(reply("new", "old")), [2]);
+	assert.deepEqual(parse(reply("none", "none")), [1,2]);
+	for (const bad of ["garbage", reply("unknown", "none"), '{"choices":[{"prompt":1,"skill":"new"}]}', '{"choices":[{"prompt":1,"skill":"new"},{"prompt":1,"skill":"old"}]}', '{"choices":[{"prompt":1,"skill":"new","extra":1},{"prompt":2,"skill":"old"}]}', '{"choices":[{"prompt":1,"skill":"new"},{"prompt":2,"skill":"old"}],"extra":1}']) assert.equal(parse(bad), null);
 });
 
 test("invocation failure requests exactly one extra revision and lists every prompt", async () => {
@@ -471,18 +504,57 @@ test("invocation failure requests exactly one extra revision and lists every pro
 	assert.equal((await controller.onProposal(proposal)).ok, true);
 	assert.equal(calls.critic, 2);
 	assert.equal(calls.edit, 1);
+	assert.ok(calls.criticErrors.some((e) => e.includes("revised draft was not rechecked")));
+	assert.match(calls.notify[0]!.message, /revised draft was not rechecked/);
+});
+
+test("debug-off interactive adapter warns before editor and cancellation prevents saving", async () => {
+	const clean = JSON.stringify({ tests: STANDARD_TESTS.map(({ id }) => ({ id, pass: true })), problems: [] });
+	for (const invocation of ['{"choices":[{"prompt":1,"skill":"unknown"}]}', '{"choices":[{"prompt":1,"skill":"deploy-staging"},{"prompt":2,"skill":"none"}]}']) {
+		const { host } = fakeHost({ criticReplies: [clean, invocation], rounds: 1 });
+		const events: string[] = [];
+		let saved = false;
+		host.onCriticError = undefined; // debug disabled
+		Object.assign(host, reviewUI(() => ({
+			notify(message: string) { events.push(message); },
+			async editor() { events.push("editor"); return undefined; },
+		})));
+		host.saveSkill = () => { saved = true; return "/unexpected"; };
+		const controller = new AutoSkillController(host);
+		const prompts = invocation.includes('"prompt":2') ? ["deploy staging", "private request"] : ["deploy staging"];
+		await controller.onTaskFinished({ ...TASK_DIGEST, userPrompts: prompts }, 10);
+		await controller.onProposal({ name: "deploy-staging", content: VALID_DRAFT });
+		assert.match(events[0]!, /Invocation check/);
+		assert.equal(events[1], "editor");
+		assert.ok(events.every((event) => !event.includes("private request")));
+		assert.equal(saved, false);
+	}
+});
+
+test("unknown invocation choice is unverified and never requests a revision", async () => {
+	const clean = JSON.stringify({tests: STANDARD_TESTS.map(({id}) => ({id, pass:true})), problems:[]});
+	const {host, calls} = fakeHost({criticReplies:[clean, '{"choices":[{"prompt":1,"skill":"unknown"}]}'], rounds:1});
+	const controller = new AutoSkillController(host);
+	await controller.onTaskFinished({...TASK_DIGEST, userPrompts:["deploy staging"]}, 10);
+	assert.equal((await controller.onProposal({name:"deploy-staging", content:VALID_DRAFT})).ok, true);
+	assert.equal(calls.critic, 2);
+	assert.equal(calls.edit, 1);
+	assert.ok(calls.criticErrors.some((e) => e.includes("unverified: invalid reply")));
+	assert.match(calls.notify[0]!.message, /Invocation check unverified/);
 });
 
 test("invocation: chosen for some prompts passes without a revision, the misses are logged", async () => {
 	const clean = JSON.stringify({tests: STANDARD_TESTS.map(({id}) => ({id, pass:true})), problems:[]});
-	const { host, calls } = fakeHost({ criticReplies: [clean, '{"choices":[{"prompt":1,"skill":"deploy-staging"},{"prompt":2,"skill":"other"}]}'], rounds: 1 });
+	const { host, calls } = fakeHost({ criticReplies: [clean, '{"choices":[{"prompt":1,"skill":"deploy-staging"},{"prompt":2,"skill":"none"}]}'], rounds: 1 });
 	const controller = new AutoSkillController(host);
 	await controller.onTaskFinished({ ...TASK_DIGEST, userPrompts: ["deploy staging again", "unrelated request"] }, 10);
 	const result = await controller.onProposal({name:"deploy-staging", content: VALID_DRAFT});
 	assert.equal(result.ok, true);
 	assert.equal(calls.critic, 2);
 	assert.equal(calls.edit, 1);
-	assert.ok(calls.criticErrors.some((e) => /chosen for 1 of 2 prompts.*unrelated request/.test(e)));
+	assert.ok(calls.criticErrors.some((e) => /chosen for 1 of 2 seen prompts.*prompt numbers 2/.test(e)));
+	assert.ok(calls.criticErrors.every((e) => !e.includes("unrelated request")));
+	assert.match(calls.notify[0]!.message, /chosen for 1 of 2 recorded prompts/);
 	assert.equal(hasStepCriterion("## Steps\n1. Run deploy.sh. Done when the tunnel answers on <port>."), true);
 	assert.equal(hasStepCriterion("## Steps\n1. Run deploy.sh.\n   **Done when**: `systemctl is-active` prints active."), true);
 	assert.equal(hasStepCriterion("## Steps\n1. Run deploy.sh — Done when ok.\n2. **Sync.** Done when: grep is empty."), true);

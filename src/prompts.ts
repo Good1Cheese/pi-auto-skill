@@ -23,7 +23,7 @@ export interface TaskDigest {
 	finalAnswer: string;
 	/** Tool results with isError: step label → first line of the error, sanitized, ≤160 chars. Max 10. */
 	errors: Array<{ step: string; firstLine: string }>;
-	/** The run settled normally (not aborted) with a non-empty final answer despite ≥1 error. */
+	/** A failed operation was later retried successfully; not proof of task-level success. */
 	recovered: boolean;
 	/** User messages that arrived while the task was still running. ≤300 chars each, max 5. */
 	corrections: string[];
@@ -160,11 +160,14 @@ export function judgePrompt(digest: TaskDigest, existing: readonly ExistingSkill
 		"",
 		"Answer create or update ONLY when at least one HARD signal is present in the digest:",
 		"- a hint — the agent itself flagged the task as a reusable procedure,",
-		"- recovered errors — the run hit errors and still finished with a working result,",
+		"- recovered errors — a failed operation was retried successfully; this does not prove task success,",
 		"- a user correction while the task ran — the user taught the working procedure,",
 		`- recurrence — earlier requests like this one in this session (count ≥ 1), or the request itself says it repeats ("every time", "again", "each sprint", "каждый раз", "опять", "как в прошлый раз"),`,
-		"- or the user explicitly asked to remember or teach the procedure for next time.",
-		"If a hard signal is present (hint, correction, recovered-errors, recurrence ≥1, or the request says it repeats), the default is create or update; skip only when the procedure itself is not reusable (no steps worth keeping) — a one-off detail such as language or file name is not a reason to skip.",
+		"- or the request contains an affirmative supported phrase: every time, each sprint, again, remember this/the...,",
+		"  for next time, teach this procedure for future runs, каждый раз, опять, как в прошлый раз, запомни,",
+		"  or научи этой процедуре для будущих запусков. Negated requests are not evidence.",
+		"  This is a narrow phrase gate, not a semantic interpretation; other wording may be rejected.",
+		"A hard signal is necessary but not sufficient: still require both proven repetition and at least 3 redoable steps. Otherwise skip.",
 		"A guess that the task MIGHT repeat later is NOT a signal. Without a hard signal, answer skip with signal \"none\".",
 		'When you answer create or update, set `signal` to the ONE hard signal you relied on: "hint", "recovered-errors", "correction", "recurrence", or "request" (the request itself says it repeats or asks to remember).',
 		"",
@@ -213,8 +216,37 @@ function signalsSection(digest: TaskDigest): string[] {
 
 const NAME_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
+/** Deliberately narrow textual evidence, not semantic interpretation of a request. */
+function explicitRequestEvidence(request: string): boolean {
+	// A negation anywhere makes the whole request ambiguous; fail closed rather than infer scope.
+	if (/\b(?:not|never|don't|dont|no|without)\b|(?:^|[^а-яё])(?:не|никогда|без)(?=$|[^а-яё])/i.test(request)) return false;
+	return /\b(?:every time|each sprint|again|remember (?:this|the)|for next time|teach this procedure for future runs)\b|каждый раз|опять|как в прошлый раз|запомни|научи (?:этой|этой же) процедуре для будущих запусков/i.test(request);
+}
+
+/** Track only identical meaningful retries initiated after a failure, never parallel siblings. */
+export class RecoveryEvidence {
+	private failed = new Set<string>();
+	private eligible = new Map<string, string>();
+	private key(tool: string, input: Record<string, unknown>): string | undefined {
+		const target = tool === "bash" ? input.command : ["read", "write", "edit"].includes(tool) ? input.path : undefined;
+		return typeof target === "string" && target.trim() ? JSON.stringify([tool, target]) : undefined;
+	}
+	start(id: string, tool: string, input: Record<string, unknown>): void {
+		const key = this.key(tool, input);
+		if (key && this.failed.has(key)) this.eligible.set(id, key);
+	}
+	result(id: string, tool: string, input: Record<string, unknown>, isError: boolean): boolean {
+		const key = this.key(tool, input);
+		const retry = key !== undefined && this.eligible.get(id) === key;
+		this.eligible.delete(id);
+		if (key && isError) this.failed.add(key);
+		if (key && !isError && retry) { this.failed.delete(key); return true; }
+		return false;
+	}
+}
+
 /** Tolerant: takes the first JSON object in the reply; anything malformed is a skip. */
-export function parseVerdict(reply: string, existing: readonly ExistingSkill[], declined: readonly string[]): Verdict {
+export function parseVerdict(reply: string, existing: readonly ExistingSkill[], declined: readonly string[], digest: TaskDigest): Verdict {
 	const match = /\{[\s\S]*?\}/.exec(reply);
 	if (!match) return { action: "skip", reason: "no JSON in the judge reply" };
 	let raw: Record<string, unknown>;
@@ -228,6 +260,13 @@ export function parseVerdict(reply: string, existing: readonly ExistingSkill[], 
 	// Hard-signal gate: create/update without a signal (or with "none") is not acceptable.
 	const signal = typeof raw.signal === "string" ? raw.signal.trim() : "";
 	if (signal === "" || signal === "none") return { action: "skip", reason: "no hard signal" };
+	const supported = signal === "hint" ? !!digest.hint?.trim()
+		: signal === "recovered-errors" ? digest.recovered && digest.errors.length > 0
+		: signal === "correction" ? digest.corrections.some((text) => !!text.trim())
+		: signal === "recurrence" ? digest.recurrence.count > 0 && digest.recurrence.examples.some((text) => !!text.trim())
+		: signal === "request" ? explicitRequestEvidence(digest.request)
+		: false;
+	if (!supported) return { action: "skip", reason: "unsupported hard signal" };
 	const name = typeof raw.name === "string" ? raw.name.trim().toLowerCase() : "";
 	if (!NAME_PATTERN.test(name) || name.length > 64) return { action: "skip", reason: `invalid skill name "${name}"` };
 	if (declined.includes(name)) return { action: "skip", reason: `"${name}" was declined before` };
@@ -249,7 +288,7 @@ export interface WrapUpInput {
 	/** The task the skill came from, so the agent can restate where it stands. */
 	digest: TaskDigest;
 	/** Writing-standard violations that exhausted the critic rounds; the user saw them and saved anyway. */
-	criticProblems?: ReadonlyArray<{ test: string; quote: string; fix: string }>;
+	criticProblems?: ReadonlyArray<{ test: string; quote: string; fix: string; omission?: { anchor: string; missing: string } }>;
 }
 
 function clipText(text: string, limit: number): string {
@@ -281,7 +320,9 @@ export function wrapUpMessage(input: WrapUpInput): string {
 			? [
 				"",
 				"The reviewer found these writing-standard violations in your draft; the user saw the list and saved anyway:",
-				...criticProblems.map((problem) => `- [${problem.test}] ${clipText(problem.quote, 160)} → ${problem.fix}`),
+				...criticProblems.map((problem) => problem.omission
+					? `- [${problem.test}] Anchor: ${clipText(problem.omission.anchor, 160)}; missing: ${problem.omission.missing} → ${problem.fix}`
+					: `- [${problem.test}] ${clipText(problem.quote, 160)} → ${problem.fix}`),
 			]
 			: []),
 		"",

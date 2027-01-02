@@ -57,6 +57,17 @@ export interface AutoSkillHost {
 	saveSkill(name: string, content: string): string;
 }
 
+/** Adapt the current interactive host UI without changing its review/consent behavior. */
+export function reviewUI(getUI: () => {
+	notify(message: string, type: "info" | "warning" | "error"): void;
+	editor(title: string, text: string): Promise<string | undefined>;
+}): Pick<AutoSkillHost, "notify" | "edit"> {
+	return {
+		notify: (message, type) => getUI().notify(message, type ?? "info"),
+		edit: (title, text) => getUI().editor(title, text),
+	};
+}
+
 export interface Proposal {
 	name: string;
 	content: string;
@@ -146,7 +157,7 @@ export class AutoSkillController {
 		let verdict: Verdict;
 		try {
 			const reply = await host.judge(judgePrompt(digest, existing, declined));
-			verdict = parseVerdict(reply, existing, declined);
+			verdict = parseVerdict(reply, existing, declined, digest);
 			host.onJudgeVerdict?.(verdict);
 		} catch (error) {
 			// Surface total judge failure (chain + fallback) even on the automatic path;
@@ -231,6 +242,11 @@ export class AutoSkillController {
 		let problems = pending.problems;
 		let criticFailed = false;
 		let criticVerified = cfg.rounds === 0;
+		const advisories: string[] = [];
+		const unverified = (diagnostic: string, summary: string) => {
+			host.onCriticError?.(diagnostic);
+			advisories.push(summary);
+		};
 		if (host.critic && cfg.enabled && pending.criticRound < cfg.rounds) {
 			// Round-1 findings are stale once a new critique round starts; a crash in a
 			// later round must not leave old findings blocking an already-fixed draft.
@@ -243,7 +259,7 @@ export class AutoSkillController {
 				try {
 					reply = await host.critic(criticPrompt(proposal.content, proposal.name, scopeDir));
 				} catch (error) {
-					host.onCriticError?.(error instanceof Error ? error.message : String(error));
+					unverified(error instanceof Error ? error.message : String(error), "Writing-standard check failed; draft unverified.");
 					criticFailed = true;
 					break;
 				}
@@ -251,7 +267,7 @@ export class AutoSkillController {
 				problems = parsedReply;
 				criticVerified = Object.values(parsedReply.verdicts).every((pass) => pass === true);
 				if (problems.length === 0) {
-					if (!criticVerified) host.onCriticError?.("critic verdicts incomplete or failed without a finding; draft unverified");
+					if (!criticVerified) unverified("critic verdicts incomplete or failed without a finding; draft unverified", "Writing-standard verdicts incomplete or invalid; draft unverified.");
 					break;
 				}
 				pending.problems = problems;
@@ -263,12 +279,12 @@ export class AutoSkillController {
 		}
 		if (host.critic && cfg.enabled && !criticFailed && criticVerified && problems.length === 0 && !pending.invocationRevised) {
 			const prompts = (pending.digest.userPrompts ?? []).slice(0, 5);
-			if (prompts.length === 0) host.onCriticError?.("invocation check skipped: no user prompts");
+			if (prompts.length === 0) unverified("invocation check skipped: no user prompts", "Invocation check skipped: no recorded user prompts.");
 			else {
 				try {
 					const reply = await host.critic(invocationPrompt(pending.existing, proposal.name, parsed.fields.description ?? "", prompts));
-					const lost = parseInvocationReply(reply, proposal.name, prompts.length);
-					if (lost === null) host.onCriticError?.("invocation check: invalid reply");
+					const lost = parseInvocationReply(reply, proposal.name, prompts.length, [...pending.existing.map((skill) => skill.name), proposal.name]);
+					if (lost === null) unverified("invocation check unverified: invalid reply", "Invocation check unverified: invalid reply.");
 					else if (lost.length === prompts.length) {
 						// Chosen for none of the real prompts: one extra revision round with the prompts quoted.
 						pending.invocationRevised = true;
@@ -276,11 +292,13 @@ export class AutoSkillController {
 						return { ok: false, message: criticFeedback([issue]) };
 					} else if (lost.length) {
 						// Chosen for some prompts only: informational, no revision.
-						host.onCriticError?.(`invocation check: chosen for ${prompts.length - lost.length} of ${prompts.length} prompts (not chosen for ${lost.map((i) => `${i}: ${prompts[i - 1]}`).join("; ")})`);
+						unverified(`invocation check advisory: chosen for ${prompts.length - lost.length} of ${prompts.length} seen prompts (not chosen for prompt numbers ${lost.join(", ")})`, `Invocation check: chosen for ${prompts.length - lost.length} of ${prompts.length} recorded prompts.`);
 					}
-				} catch (error) { host.onCriticError?.(error instanceof Error ? error.message : String(error)); }
+				} catch (error) { unverified(error instanceof Error ? error.message : String(error), "Invocation check failed or was skipped; selection unverified."); }
 			}
 		}
+		if (cfg.enabled && cfg.rounds > 0 && pending.invocationRevised) unverified("invocation check advisory: revised draft was not rechecked", "Invocation check: revised draft was not rechecked.");
+		if (advisories.length) host.notify(`auto-skill: review advisory:\n${advisories.map((item) => `- ${item}`).join("\n")}`, "warning");
 		if (problems.length > 0) {
 			// Round cap exhausted with findings: the user decides, so show the list while editing.
 			host.notify(`auto-skill: the draft failed the writing standard checks (saved anyway after your review):\n${renderProblems(problems).join("\n")}`, "warning");

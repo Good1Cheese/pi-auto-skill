@@ -13,9 +13,9 @@ import { existsSync, readFileSync } from "node:fs";
 import { Type } from "typebox";
 import { Box, Text } from "@earendil-works/pi-tui";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { AutoSkillController, type AutoSkillHost } from "./src/controller.ts";
+import { AutoSkillController, reviewUI, type AutoSkillHost } from "./src/controller.ts";
 import { readState, writeState } from "./src/project-state.ts";
-import { clip, computeRecurrence, describeCall, loadReferenceSkill, HINT_GUIDELINE, HINT_TOOL, PROPOSE_TOOL, recordVerification, savedBlock, type TaskDigest } from "./src/prompts.ts";
+import { clip, computeRecurrence, describeCall, loadReferenceSkill, HINT_GUIDELINE, HINT_TOOL, PROPOSE_TOOL, recordVerification, RecoveryEvidence, savedBlock, type TaskDigest } from "./src/prompts.ts";
 import { listProjectSkills, projectRoot, saveSkill, skillReadName, skillsDir } from "./src/skill-files.ts";
 import { skillReadCounts } from "./src/critic.ts";
 import { claimInstance } from "./src/instance-guard.ts";
@@ -101,6 +101,12 @@ export default function autoSkillExtension(pi: ExtensionAPI) {
 	const isSubagent = isMarkedSubagent(process.env[CHILD_FLAG], process.pid, process.ppid);
 
 	let digest: TaskDigest = emptyDigest();
+	const recoveryByDigest = new WeakMap<TaskDigest, RecoveryEvidence>();
+	const recovery = () => {
+		let tracker = recoveryByDigest.get(digest);
+		if (!tracker) { tracker = new RecoveryEvidence(); recoveryByDigest.set(digest, tracker); }
+		return tracker;
+	};
 	let toolNames: string[] = [];
 	// A user prompt that arrived while a run was active ("steer"/"followUp" delivery) marks the
 	// follow-up run as a CONTINUATION: the digest is kept and the text becomes a correction.
@@ -331,8 +337,7 @@ export default function autoSkillExtension(pi: ExtensionAPI) {
 				});
 			},
 			confirm: (title, message) => ctx.ui.confirm(title, message),
-			notify: (message, type) => ctx.ui.notify(message, type ?? "info"),
-			edit: (title, text) => ctx.ui.editor(title, text),
+			...reviewUI(() => ctx.ui),
 			sendBrief: (text) => {
 				writingRun = true;
 				pi.sendUserMessage(text);
@@ -409,8 +414,7 @@ export default function autoSkillExtension(pi: ExtensionAPI) {
 			...hostFor(ctx),
 			// Always resolve against the latest context, so UI calls never hit a stale one.
 			confirm: (title, message) => (lastCtx ?? ctx).ui.confirm(title, message),
-			notify: (message, type) => (lastCtx ?? ctx).ui.notify(message, type ?? "info"),
-			edit: (title, text) => (lastCtx ?? ctx).ui.editor(title, text),
+			...reviewUI(() => (lastCtx ?? ctx).ui),
 		});
 		return controller;
 	};
@@ -466,6 +470,7 @@ export default function autoSkillExtension(pi: ExtensionAPI) {
 
 	pi.on("tool_call", (event, ctx) => {
 		if (event.toolName === PROPOSE_TOOL) return undefined;
+		recovery().start(event.toolCallId, event.toolName, event.input as Record<string, unknown>);
 		toolNames.push(event.toolName);
 		digest.steps.push(describeCall(event.toolName, event.input as Record<string, unknown>));
 		// Per-skill read counter: a read of skills/<name>/SKILL.md counts as "the skill was used".
@@ -500,6 +505,7 @@ export default function autoSkillExtension(pi: ExtensionAPI) {
 
 	pi.on("tool_result", (event) => {
 		const input = event.input as Record<string, unknown>;
+		if (recovery().result(event.toolCallId, event.toolName, input, event.isError)) digest.recovered = true;
 		if (event.toolName === "write" || event.toolName === "edit") {
 			const path = input.path;
 			if (!event.isError && typeof path === "string" && !digest.changedFiles.includes(path)) digest.changedFiles.push(path);
@@ -559,9 +565,7 @@ export default function autoSkillExtension(pi: ExtensionAPI) {
 			digestJudged = false;
 			return;
 		}
-		// The run settled normally: record whether it recovered from errors and whether this
-		// request resembles earlier ones in this session — both are hard signals for the judge.
-		digest.recovered = digest.errors.length > 0 && digest.finalAnswer.trim().length > 0;
+		// A successful retry is recorded at tool_result; it does not prove task success.
 		digest.recurrence = computeRecurrence(digest.request, priorUserRequests(ctx));
 		inputDuringRun = false;
 		if (writingRun) {

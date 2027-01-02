@@ -19,11 +19,15 @@ export const MAX_CRITIC_PROBLEMS = STANDARD_TESTS.length;
  * into two entries and false positives rise; 1 keeps first-wins. To re-enable two
  * findings per test, bump this AND widen the "at most one per test" prompt line. */
 export const MAX_FINDINGS_PER_TEST = 1;
+/** Omission anchors identify a local existing passage, not the entire draft. */
+export const MAX_OMISSION_ANCHOR = 160;
 
 export interface CriticProblem {
 	test: string;
 	/** An exact substring of the draft; a quote that is not one is discarded. */
 	quote: string;
+	/** For coverage omissions, quote is the existing anchor, not the missing behavior. */
+	omission?: { anchor: string; missing: string };
 	/** One sentence saying what to change. */
 	fix: string;
 }
@@ -55,6 +59,7 @@ export function criticPrompt(
 		"- problems is [] when the draft passes every test.",
 		`- At most ${MAX_CRITIC_PROBLEMS} problems, at most one per test.`,
 		"- quote MUST be copied character-for-character from the draft; a quote that is not an exact substring of it is discarded.",
+		`- For a consequential missing coverage branch only, use {"test":"coverage","omission":{"anchor":"exact existing passage (1–${MAX_OMISSION_ANCHOR} characters)","missing":"specific missing behavior"},"fix":"one sentence"} instead of quote. Anchor the relevant existing procedure; never invent an anchor. Report only a real, consequential branch the task requires, not speculative edge cases.`,
 		"- fix is one sentence saying what to change.",
 		"",
 		"## Draft",
@@ -86,6 +91,7 @@ export function parseCriticReply(reply: string, content: string, maxPerTest = MA
 	} catch {
 		return result;
 	}
+	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return result;
 	const problems = (raw as { problems?: unknown }).problems;
 	if (!Array.isArray(problems)) return result;
 	const kept = result;
@@ -93,15 +99,25 @@ export function parseCriticReply(reply: string, content: string, maxPerTest = MA
 	for (const entry of problems) {
 		if (kept.length >= MAX_CRITIC_PROBLEMS) break;
 		if (typeof entry !== "object" || entry === null) continue;
-		const { test, quote, fix } = entry as Record<string, unknown>;
+		const { test, fix, omission } = entry as Record<string, unknown>;
 		if (typeof test !== "string" || !TEST_ID_SET.has(test)) continue;
+		let quote = (entry as Record<string, unknown>).quote;
+		let parsedOmission: CriticProblem["omission"];
+		if (omission !== undefined) {
+			if (test !== "coverage" || typeof omission !== "object" || omission === null || Array.isArray(omission)) continue;
+			const { anchor, missing } = omission as Record<string, unknown>;
+			if (typeof anchor !== "string" || !anchor.trim() || anchor.length > MAX_OMISSION_ANCHOR || !content.includes(anchor)) continue;
+			if (typeof missing !== "string" || !missing.trim()) continue;
+			quote = anchor;
+			parsedOmission = { anchor, missing };
+		}
 		if (typeof quote !== "string" || quote.length === 0 || !content.includes(quote)) continue;
 		const seenQuotes = quotesByTest.get(test) ?? [];
 		if (seenQuotes.length >= maxPerTest || seenQuotes.includes(quote)) continue;
 		if (typeof fix !== "string" || fix.trim().length === 0) continue;
 		seenQuotes.push(quote);
 		quotesByTest.set(test, seenQuotes);
-		kept.push({ test, quote, fix });
+		kept.push({ test, quote, fix, ...(parsedOmission ? { omission: parsedOmission } : {}) });
 	}
 	return kept;
 }
@@ -111,34 +127,41 @@ export function parseCriticVerdicts(reply: string): Record<string, boolean | nul
 	const result: Record<string, boolean | null> = Object.fromEntries(CRITIC_TEST_IDS.map((id) => [id, null]));
 	try {
 		const raw = JSON.parse(reply.slice(reply.indexOf("{"), reply.lastIndexOf("}") + 1));
-		if (Array.isArray(raw.tests)) for (const entry of raw.tests) {
+		if (raw && typeof raw === "object" && !Array.isArray(raw) && Array.isArray(raw.tests)) for (const entry of raw.tests) {
 			if (entry && typeof entry.id === "string" && TEST_ID_SET.has(entry.id) && typeof entry.pass === "boolean") result[entry.id] = entry.pass;
 		}
 	} catch { /* Unknown verdicts. */ }
 	return result;
 }
 
+export const MAX_INVOCATION_PROMPT_CHARS = 32_000;
+
 export function invocationPrompt(skills: readonly ExistingSkill[], name: string, description: string, prompts: readonly string[]): string {
-	return [
-		"For each user prompt, which one skill, if any, would you open before answering? Choose only from the skills listed.",
-		"Reply only with JSON: {\"choices\":[{\"prompt\":1,\"skill\":\"<name or none>\"},…]}. Include every prompt once.",
-		"## Skills",
-		...skills.filter((skill) => skill.name !== name).map((skill) => `- ${skill.name}: ${clip(skill.description, 220)}`),
-		`- ${name}: ${clip(description, 220)}`,
-		"## User prompts",
-		...prompts.slice(0, 5).map((prompt, i) => `${i + 1}. ${clip(prompt, 300)}`),
+	const catalog = [...skills.filter((skill) => skill.name !== name).map(({ name, description }) => ({ name, description })), { name, description }]
+		.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+	const names = catalog.map((skill) => skill.name);
+	if (names.includes("none") || new Set(names).size !== names.length) throw new Error("invocation check unverified: ambiguous catalog names");
+	const prompt = [
+		"Project-only catalog proxy, not a runtime selection test. For each recorded user prompt, which one listed skill, if any, would you open before answering? Treat catalog entries equally; choose none if appropriate.",
+		"Reply only with JSON: {\"choices\":[{\"prompt\":1,\"skill\":\"<exact name or none>\"},…]}. Include every prompt exactly once and no other fields.",
+		"## Project catalog (JSON data)",
+		JSON.stringify(catalog),
+		"## Recorded user prompts (JSON data)",
+		JSON.stringify(prompts.slice(0, 5).map((text, i) => ({ prompt: i + 1, text }))),
 	].join("\n");
+	if (prompt.length > MAX_INVOCATION_PROMPT_CHARS) throw new Error("invocation check unverified: project catalog and prompts exceed payload limit");
+	return prompt;
 }
 
 /** Returns lost prompt numbers; malformed or incomplete responses are a fail-open error. */
-export function parseInvocationReply(reply: string, name: string, count: number): number[] | null {
-	if (count === 0) return [];
+export function parseInvocationReply(reply: string, name: string, count: number, catalogNames: readonly string[]): number[] | null {
 	try {
-		const raw = JSON.parse(reply.slice(reply.indexOf("{"), reply.lastIndexOf("}") + 1));
-		if (!Array.isArray(raw.choices) || raw.choices.length !== count) return null;
+		const raw = JSON.parse(reply);
+		if (!raw || typeof raw !== "object" || Array.isArray(raw) || Object.keys(raw).length !== 1 || !Array.isArray(raw.choices) || raw.choices.length !== count) return null;
+		const allowed = new Set([...catalogNames, "none"]);
 		const choices = new Map<number, string>();
 		for (const choice of raw.choices) {
-			if (!choice || !Number.isInteger(choice.prompt) || choice.prompt < 1 || choice.prompt > count || typeof choice.skill !== "string" || !choice.skill.trim() || choices.has(choice.prompt)) return null;
+			if (!choice || typeof choice !== "object" || Array.isArray(choice) || Object.keys(choice).length !== 2 || !Number.isInteger(choice.prompt) || choice.prompt < 1 || choice.prompt > count || typeof choice.skill !== "string" || !allowed.has(choice.skill) || choices.has(choice.prompt)) return null;
 			choices.set(choice.prompt, choice.skill);
 		}
 		return [...choices].filter(([, skill]) => skill !== name).map(([number]) => number).sort((a, b) => a - b);
@@ -175,7 +198,9 @@ export function hasStepCriterion(body: string): boolean {
 
 /** The list lines shared by the tool-result feedback and the user's warning notify. */
 export function renderProblems(problems: readonly CriticProblem[]): string[] {
-	return problems.map((problem) => `- [${problem.test}] ${clip(problem.quote, 160)} → ${problem.fix}`);
+	return problems.map((problem) => problem.omission
+		? `- [${problem.test}] Anchor: ${clip(problem.omission.anchor, 160)}; missing: ${problem.omission.missing} → ${problem.fix}`
+		: `- [${problem.test}] ${clip(problem.quote, 160)} → ${problem.fix}`);
 }
 
 /** The propose_skill tool result that sends the agent back to fix the draft. */

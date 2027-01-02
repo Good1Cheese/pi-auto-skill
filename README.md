@@ -83,13 +83,13 @@ Project-level override: `<projectRoot>/.pi/auto-skill.config.json`, deep-merged 
 
 The digest sent to the judge carries hard evidence, rendered in a `## Signals` section:
 
-- `errors` — tool results with `isError` (step label + first result line, sanitized, ≤160 chars, max 10) and `recovered` (the run still settled normally with a non-empty answer).
+- `errors` — tool results with `isError` (step label + first result line, sanitized, ≤160 chars, max 10). `recovered` means an identical bash command or same-tool file path was retried after failure and returned without `isError`. It is not proof of task-level success; other recovery strategies are missed, and tool-result handlers may have transformed the result.
 - `corrections` — user messages that arrived **while the task was running** (≤300 chars each, max 5). Such a message is a correction of the CURRENT task, not a new task: the digest is only reset when the previous run has settled.
 - `verification` — the last ≤3 test / check / lint / build-style tool calls with their outcome.
 - `recurrence` — earlier user requests in this session sharing ≥3 significant words with the current request (count + ≤2 excerpts).
 - `hint` — see `skill_hint` below.
 
-The judge must answer `create`/`update` with a `signal` naming the hard evidence it relied on (`hint`, `recovered-errors`, `correction`, `recurrence`, `request`). `parseVerdict` enforces it structurally: `create`/`update` with `signal` missing or `"none"` becomes `skip` ("no hard signal") — verbosity of the judge model cannot bypass the gate.
+The judge must answer `create`/`update` with a `signal` naming the hard evidence it relied on (`hint`, `recovered-errors`, `correction`, `recurrence`, `request`). `parseVerdict` rejects unknown or unsupported signals against the digest. Request evidence uses a deliberately narrow English/Russian phrase match, including “teach this procedure for future runs” and “научи этой процедуре для будущих запусков”. A recognized negation anywhere in the request rejects the request signal conservatively; other wording or negation may be missed, and context is not understood. Reusability and the three-step criterion remain model judgments, not deterministic proofs.
 
 ## `skill_hint` (in-flow hint)
 
@@ -127,14 +127,11 @@ situation, the description template `"<verb> <object> (<scope>) — use when …
 A scope hint line is added when the task changed files: `Scope: the task touched files under
 <common-dir>; name that scope in the first clause of the description.`
 
-The judge prompt now states the burden explicitly: a hard signal (hint, correction,
-recovered-errors, recurrence ≥1, or an explicit repeat) defaults to create/update; skip only
-when the procedure itself is not reusable — a one-off detail such as language or file name is
-not a reason to skip.
+The judge prompt requires a hard signal as well as proven repetition and at least three redoable steps; a signal alone does not default to create or update.
 
 ## The draft critic
 
-Before the first critic call, the controller checks frontmatter, body length (800 characters or 60% of the previous body for updates), and a Done when criterion; invalid drafts must be revised before editing. After a clean critique (or immediately, when critic rounds are set to 0), the same judge route checks which skill it would open for up to five recorded task prompts; when the proposed skill is chosen for none of them, one extra revision is requested, while partial misses are only logged. Empty prompt lists skip the check and judge failures remain fail-open.
+Before the first critic call, the controller checks frontmatter, body length (800 characters or 60% of the previous body for updates), and a Done when criterion; invalid drafts must be revised before editing. After a clean critique (or immediately, when critic rounds are set to 0), one judge call compares the project skill catalog against up to five previously seen task prompts. This is a project-only proxy, not a runtime selection test or an independent negative test. If the proposed skill is chosen for none, one extra revision is requested without a recheck; partial results and the missing recheck are advisory and logged. Empty prompts, ambiguous or oversized catalogs, malformed replies, and judge failures leave the check unverified and fail open to user review.
 
 `src/critic.ts` runs the draft past the judge route (thinking low) before the editor opens:
 `criticPrompt()` asks for STRICT JSON with a per-test verdict list and `"problems":[{"test","quote","fix"}]`; a finding counts

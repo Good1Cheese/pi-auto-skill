@@ -14,6 +14,7 @@ import {
 	judgePrompt,
 	parseVerdict,
 	recordVerification,
+	RecoveryEvidence,
 	significantWords,
 	STANDARD_TESTS,
 	type ReferenceSkill,
@@ -68,7 +69,7 @@ test("judgePrompt keeps the JSON output contract and the reason language rule", 
 test("parseVerdict still maps the JSON reply to a create verdict", () => {
 	// Note: parseVerdict lowercases but does not kebab-case; "Deploy Staging" would be skipped.
 	// Round 2: the hard-signal gate — create/update must carry a signal, which is echoed back.
-	const verdict = parseVerdict('{"action":"create","name":"Deploy-Staging","signal":"request","reason":"repeats weekly"}', [], []);
+	const verdict = parseVerdict('{"action":"create","name":"Deploy-Staging","signal":"request","reason":"repeats weekly"}', [], [], { ...DIGEST, request: "deploy to staging every time" });
 	assert.deepEqual(verdict, { action: "create", name: "deploy-staging", reason: "repeats weekly", signal: "request" });
 });
 
@@ -181,27 +182,27 @@ test("HINT_GUIDELINE names skill_hint and the trigger conditions", () => {
 // ---- Round 2: parseVerdict hard-signal gate ----
 
 test("parseVerdict: create/update without a signal (or signal none) is a skip", () => {
-	assert.deepEqual(parseVerdict('{"action":"create","name":"a-b","reason":"r"}', [], []), {
+	assert.deepEqual(parseVerdict('{"action":"create","name":"a-b","reason":"r"}', [], [], DIGEST), {
 		action: "skip",
 		reason: "no hard signal",
 	});
-	assert.deepEqual(parseVerdict('{"action":"create","name":"a-b","signal":"none","reason":"r"}', [], []), {
+	assert.deepEqual(parseVerdict('{"action":"create","name":"a-b","signal":"none","reason":"r"}', [], [], DIGEST), {
 		action: "skip",
 		reason: "no hard signal",
 	});
-	assert.deepEqual(parseVerdict('{"action":"update","name":"a-b","signal":"  ","reason":"r"}', [], []), {
+	assert.deepEqual(parseVerdict('{"action":"update","name":"a-b","signal":"  ","reason":"r"}', [], [], DIGEST), {
 		action: "skip",
 		reason: "no hard signal",
 	});
 });
 
 test("parseVerdict: a real signal is kept on the verdict", () => {
-	const verdict = parseVerdict('{"action":"create","name":"a-b","signal":"recovered-errors","reason":"r"}', [], []);
+	const verdict = parseVerdict('{"action":"create","name":"a-b","signal":"recovered-errors","reason":"r"}', [], [], { ...DIGEST, recovered: true, errors: [{ step: "bash: test", firstLine: "failed" }] });
 	assert.deepEqual(verdict, { action: "create", name: "a-b", reason: "r", signal: "recovered-errors" });
 });
 
 test("parseVerdict: skip verdicts are unaffected by the signal gate", () => {
-	const verdict = parseVerdict('{"action":"skip","reason":"one-off config edit"}', [], []);
+	const verdict = parseVerdict('{"action":"skip","reason":"one-off config edit"}', [], [], DIGEST);
 	assert.deepEqual(verdict, { action: "skip", reason: "one-off config edit" });
 });
 
@@ -275,11 +276,47 @@ test("commonDir returns the longest shared directory, '' for the project root", 
 	assert.equal(commonDir([]), "");
 });
 
-test("judgePrompt makes hard signals the default: skip needs a non-reusable procedure", () => {
+test("judgePrompt requires repetition and redoable steps despite a signal", () => {
 	const prompt = judgePrompt(DIGEST, [], []);
-	assert.match(prompt, /If a hard signal is present \(hint, correction, recovered-errors, recurrence ≥1, or the request says it repeats\), the default is create or update/);
-	assert.match(prompt, /skip only when the procedure itself is not reusable \(no steps worth keeping\)/);
-	assert.match(prompt, /a one-off detail such as language or file name is not a reason to skip/);
+	assert.match(prompt, /hard signal is necessary but not sufficient/);
+	assert.match(prompt, /proven repetition and at least 3 redoable steps/);
+});
+
+test("judge gate verifies the claimed signal against the digest", () => {
+	for (const signal of ["invented", "hint", "recovered-errors", "correction", "recurrence", "request"]) {
+		assert.equal(parseVerdict(JSON.stringify({ action: "create", name: "a-b", signal }), [], [], DIGEST).action, "skip", signal);
+	}
+	for (const [signal, digest] of [
+		["hint", { ...DIGEST, hint: "reusable" }],
+		["correction", { ...DIGEST, corrections: ["use staging"] }],
+		["recurrence", { ...DIGEST, recurrence: { count: 1, examples: ["deploy staging again"] } }],
+		["request", { ...DIGEST, request: "deploy again" }],
+	] as const) {
+		assert.equal(parseVerdict(JSON.stringify({ action: "create", name: "a-b", signal }), [], [], digest).action, "create", signal);
+	}
+});
+
+test("request evidence recognizes supported affirmative phrases but rejects negation", () => {
+	const reply = '{"action":"create","name":"a-b","signal":"request"}';
+	for (const request of ["teach this procedure for future runs", "Please remember this", "научи этой процедуре для будущих запусков", "Запомни это", "делай каждый раз"]) {
+		assert.equal(parseVerdict(reply, [], [], { ...DIGEST, request }).action, "create", request);
+	}
+	for (const request of ["do not remember this", "don't remember this", "never do this again", "не запомни это", "никогда не делай это опять", "do not teach this procedure for future runs"]) {
+		assert.equal(parseVerdict(reply, [], [], { ...DIGEST, request }).action, "skip", request);
+	}
+});
+
+test("recovery requires a later initiated matching successful retry", () => {
+	const r = new RecoveryEvidence();
+	const input = { command: "npm test" };
+	r.start("a", "bash", input);
+	r.start("parallel", "bash", input);
+	assert.equal(r.result("a", "bash", input, true), false);
+	assert.equal(r.result("parallel", "bash", input, false), false);
+	r.start("other", "bash", { command: "echo ok" });
+	assert.equal(r.result("other", "bash", { command: "echo ok" }, false), false);
+	r.start("retry", "bash", input);
+	assert.equal(r.result("retry", "bash", input, false), true);
 });
 
 test("describeCall: command branch wins, then path, then clipped JSON", () => {
@@ -299,8 +336,12 @@ test("wrapUpMessage renders exhausted critic problems for the agent's recap", ()
 		path: "/proj/.agents/skills/deploy-staging/SKILL.md",
 		edited: true,
 		digest: DIGEST,
-		criticProblems: [{ test: "inputs", quote: "port 30141 appears twice", fix: "Use <port> after the Inputs section." }],
+		criticProblems: [
+			{ test: "inputs", quote: "port 30141 appears twice", fix: "Use <port> after the Inputs section." },
+			{ test: "coverage", quote: "Deploy", omission: { anchor: "Deploy", missing: "failed deployment recovery" }, fix: "Add recovery." },
+		],
 	});
 	assert.match(message, /writing-standard violations/);
 	assert.match(message, /\[inputs\] port 30141 appears twice → Use <port> after the Inputs section\./);
+	assert.match(message, /\[coverage\] Anchor: Deploy; missing: failed deployment recovery → Add recovery\./);
 });

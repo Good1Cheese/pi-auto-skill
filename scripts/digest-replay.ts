@@ -12,8 +12,9 @@
  * - finalAnswer: text of the last assistant message that has a text block, trimmed;
  * - request: the user text at --from; corrections: later in-slice user texts not
  *   starting with "[auto-skill]", clip(300), max 5;
- * - recovered = errors seen AND a non-empty final answer; recurrence is left empty
- *   (the recorder computes it against the whole session, replay sees only the slice).
+ * - recovered uses observed matching retries from in-slice tool calls and results;
+ *   recurrence is left empty (replay sees only the slice). Incomplete event histories
+ *   can miss recovery; final answer text is never evidence of recovery.
  *
  * Usage:
  *   node scripts/digest-replay.ts --session <jsonl> --from <line> --to <line>
@@ -23,7 +24,7 @@
  */
 
 import { readFileSync } from "node:fs";
-import { clip, describeCall, PROPOSE_TOOL, recordVerification, type TaskDigest } from "../src/prompts.ts";
+import { clip, describeCall, PROPOSE_TOOL, recordVerification, RecoveryEvidence, type TaskDigest } from "../src/prompts.ts";
 import { sanitizeLogText } from "../src/judge-route.ts";
 
 interface SessionEntry {
@@ -108,6 +109,7 @@ function main(): void {
 	// toolCall id → arguments, so a separate toolResult message can be joined back
 	// to the input the recorder saw on its tool_result event.
 	const calls = new Map<string, ToolCallItem>();
+	const recovery = new RecoveryEvidence();
 	for (const entry of slice) {
 		const message = entry.message;
 		if (!message) continue;
@@ -115,7 +117,10 @@ function main(): void {
 			if (!Array.isArray(message.content)) continue;
 			for (const part of message.content as ToolCallItem[]) {
 				if (!part || part.type !== "toolCall") continue;
-				if (typeof part.id === "string") calls.set(part.id, part);
+				if (typeof part.id === "string") {
+					calls.set(part.id, part);
+					if (typeof part.name === "string") recovery.start(part.id, part.name, (part.arguments ?? {}) as Record<string, unknown>);
+				}
 				// The recorder drops propose_skill from steps/toolNames but still processes its result.
 				if (part.name !== PROPOSE_TOOL && typeof part.name === "string") {
 					digest.steps.push(describeCall(part.name, (part.arguments ?? {}) as Record<string, unknown>));
@@ -128,6 +133,7 @@ function main(): void {
 			const call = calls.get(result.toolCallId ?? "");
 			const input = (call?.arguments ?? {}) as Record<string, unknown>;
 			const toolName = result.toolName ?? call?.name ?? "";
+			if (call && result.toolCallId && recovery.result(result.toolCallId, toolName, input, !!result.isError)) digest.recovered = true;
 			if ((toolName === "write" || toolName === "edit") && !result.isError) {
 				const path = input.path;
 				if (typeof path === "string" && !digest.changedFiles.includes(path)) digest.changedFiles.push(path);
@@ -150,8 +156,6 @@ function main(): void {
 			if (digest.corrections.length > 5) digest.corrections.shift();
 		}
 	}
-	digest.recovered = digest.errors.length > 0 && digest.finalAnswer.trim().length > 0;
-
 	console.log(JSON.stringify(digest, null, 2));
 }
 
